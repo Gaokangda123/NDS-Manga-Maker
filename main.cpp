@@ -7,12 +7,9 @@
 #include <ctype.h>
 
 // ================= 触控防抖设置 =================
-// 防抖死区（像素）：笔尖移动小于该值时锁定画面不抖动
-// 默认 3 像素最稳；如果觉得拖动不够灵敏可改 2，如果老机子屏幕老化抖得厉害可改 4
 #define TOUCH_DEADZONE   3
 // ================================================
 
-// 默认按键（如果本地软件生成了 keys.cfg，启动时会自动覆盖为你的自定义按键）
 static u32 btn_zoom_in      = KEY_RIGHT;
 static u32 btn_zoom_out     = KEY_LEFT;
 static u32 btn_next_page    = KEY_UP;
@@ -44,6 +41,11 @@ static u32 btn_prev_chapter = KEY_R;
 #define FULL_SIZE        (FULL_W * FULL_H * 2)
 #define DEBOUNCE_FRAMES  12 
 
+// 锐利双线性权重映射表
+static const uint8_t SHARP_WEIGHT_LUT[16] = {
+    0, 0, 0, 0, 1, 2, 4, 7, 9, 12, 14, 15, 16, 16, 16, 16
+};
+
 static u16 thumb_buffer[THUMB_W * THUMB_H] __attribute__((aligned(4)));      
 static u16 next_thumb_buffer[THUMB_W * THUMB_H] __attribute__((aligned(4))); 
 static u16 mid_res_buffer[MID_W * MID_H] __attribute__((aligned(4)));
@@ -51,15 +53,107 @@ static u16 high_res_buffer[FULL_W * FULL_H] __attribute__((aligned(4)));
 static u16 zoom_buffer[CROP_W * CROP_H] __attribute__((aligned(4)));          
 
 #if FULL_SCALE >= 4
-static const float ZOOM_LEVELS[] = {1.5f, 2.0f, 3.0f, 4.0f};
+static const float ZOOM_LEVELS[] = {1.5f, 2.0f, 2.5f, 3.0f, 4.0f};
 #else
 static const float ZOOM_LEVELS[] = {1.5f, 2.0f, 2.5f, 3.0f};
 #endif
-static int current_zoom_idx = 3;
+static const int NUM_ZOOM_LEVELS = sizeof(ZOOM_LEVELS) / sizeof(ZOOM_LEVELS[0]);
+static int current_zoom_idx = NUM_ZOOM_LEVELS - 1;
 
 static int valid_chapters[256];
 static int total_chapters = 0;
 static int current_chapter_idx = 0;
+
+// ================= 竖屏正向迷你 5x7 字体绘制 =================
+static void get_glyph_5x7(char c, uint8_t out[7]) {
+    memset(out, 0, 7);
+    static const uint8_t digits[10][7] = {
+        {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, // 0
+        {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, // 1
+        {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}, // 2
+        {0x1F,0x02,0x04,0x02,0x01,0x11,0x0E}, // 3
+        {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, // 4
+        {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}, // 5
+        {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}, // 6
+        {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}, // 7
+        {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, // 8
+        {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}, // 9
+    };
+    static const uint8_t letters[26][7] = {
+        {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}, // A
+        {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}, // B
+        {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}, // C
+        {0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}, // D
+        {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}, // E
+        {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}, // F
+        {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}, // G
+        {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}, // H
+        {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}, // I
+        {0x07,0x02,0x02,0x02,0x02,0x12,0x0C}, // J
+        {0x11,0x12,0x14,0x18,0x14,0x12,0x11}, // K
+        {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}, // L
+        {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}, // M
+        {0x11,0x19,0x15,0x13,0x11,0x11,0x11}, // N
+        {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}, // O
+        {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}, // P
+        {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}, // Q
+        {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}, // R
+        {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}, // S
+        {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}, // T
+        {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}, // U
+        {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}, // V
+        {0x11,0x11,0x11,0x15,0x15,0x1B,0x11}, // W
+        {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}, // X
+        {0x11,0x11,0x0A,0x04,0x04,0x04,0x04}, // Y
+        {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}, // Z
+    };
+    if (c >= '0' && c <= '9') { memcpy(out, digits[c - '0'], 7); return; }
+    if (c >= 'a' && c <= 'z') c -= 32;
+    if (c >= 'A' && c <= 'Z') { memcpy(out, letters[c - 'A'], 7); return; }
+    if (c == ':') { uint8_t g[7]={0x00,0x04,0x04,0x00,0x04,0x04,0x00}; memcpy(out,g,7); }
+    else if (c == '/') { uint8_t g[7]={0x01,0x01,0x02,0x04,0x08,0x10,0x10}; memcpy(out,g,7); }
+    else if (c == '-') { uint8_t g[7]={0x00,0x00,0x00,0x1F,0x00,0x00,0x00}; memcpy(out,g,7); }
+    else if (c == '+') { uint8_t g[7]={0x00,0x04,0x04,0x1F,0x04,0x04,0x00}; memcpy(out,g,7); }
+    else if (c == '(') { uint8_t g[7]={0x02,0x04,0x08,0x08,0x08,0x04,0x02}; memcpy(out,g,7); }
+    else if (c == ')') { uint8_t g[7]={0x08,0x04,0x02,0x02,0x02,0x04,0x08}; memcpy(out,g,7); }
+}
+
+static inline void draw_px_portrait(u16* buf, int px, int py, u16 color) {
+    if (px < 0 || px >= 192 || py < 0 || py >= 256) return;
+    int nds_x = 255 - py;
+    int nds_y = px;
+    buf[nds_y * THUMB_W + nds_x] = color;
+}
+
+static void fill_rect_portrait(u16* buf, int x, int y, int w, int h, u16 color) {
+    for (int j = y; j < y + h; j++) {
+        for (int i = x; i < x + w; i++) {
+            draw_px_portrait(buf, i, j, color);
+        }
+    }
+}
+
+static void draw_text_portrait(u16* buf, int x, int y, const char* s, u16 color, int scale) {
+    uint8_t glyph[7];
+    int cx = x;
+    while (*s) {
+        get_glyph_5x7(*s, glyph);
+        for (int row = 0; row < 7; row++) {
+            for (int col = 0; col < 5; col++) {
+                if (glyph[row] & (1 << (4 - col))) {
+                    for (int sy = 0; sy < scale; sy++) {
+                        for (int sx = 0; sx < scale; sx++) {
+                            draw_px_portrait(buf, cx + col * scale + sx, y + row * scale + sy, color);
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6 * scale;
+        s++;
+    }
+}
+// =============================================================
 
 void load_key_config() {
     FILE* f = fopen("nitro:/keys.cfg", "r");
@@ -116,6 +210,51 @@ bool is_file_exist(int chapter, int page, const char* suffix) {
     return false;
 }
 
+int count_chapter_pages(int chapter) {
+    if (!is_file_exist(chapter, 1, "thumb")) return 1;
+    int lo = 1, hi = 999;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) / 2;
+        if (is_file_exist(chapter, mid, "thumb")) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+void draw_jump_menu(int bg_top, int sel_chap_idx, int sel_page, int max_pages) {
+    memcpy(zoom_buffer, next_thumb_buffer, THUMB_SIZE);
+
+    u16 bg_col     = RGB15(3, 4, 7) | BIT(15);
+    u16 border_col = RGB15(26, 26, 30) | BIT(15);
+    u16 white      = RGB15(31, 31, 31) | BIT(15);
+    u16 yellow     = RGB15(31, 29, 10) | BIT(15);
+    u16 cyan       = RGB15(14, 28, 31) | BIT(15);
+
+    // 绘制居中弹窗背景与边框
+    fill_rect_portrait(zoom_buffer, 10, 42, 172, 172, border_col);
+    fill_rect_portrait(zoom_buffer, 12, 44, 168, 168, bg_col);
+
+    draw_text_portrait(zoom_buffer, 42, 54, "JUMP MENU", yellow, 2);
+    fill_rect_portrait(zoom_buffer, 20, 74, 152, 1, border_col);
+
+    char line[32];
+    sprintf(line, "CH: %04d (%d/%d)", valid_chapters[sel_chap_idx], sel_chap_idx + 1, total_chapters);
+    draw_text_portrait(zoom_buffer, 22, 86, line, cyan, 1);
+
+    sprintf(line, "PG: %03d / %03d", sel_page, max_pages);
+    draw_text_portrait(zoom_buffer, 22, 104, line, white, 2);
+
+    fill_rect_portrait(zoom_buffer, 20, 128, 152, 1, border_col);
+
+    draw_text_portrait(zoom_buffer, 22, 138, "UP/DN : +/-1 PG", white, 1);
+    draw_text_portrait(zoom_buffer, 22, 152, "LT/RT : +/-10 PG", white, 1);
+    draw_text_portrait(zoom_buffer, 22, 166, "L / R : PREV/NEXT CH", white, 1);
+    draw_text_portrait(zoom_buffer, 22, 186, "A: GO   B/SEL: BACK", yellow, 1);
+
+    DC_FlushRange(zoom_buffer, THUMB_SIZE);
+    dmaCopy(zoom_buffer, bgGetGfxPtr(bg_top), THUMB_SIZE);
+}
+
 static inline u32 unpack_rgb555(u16 p) {
     return ((u32)p | ((u32)p << 16)) & 0x03E07C1F;
 }
@@ -155,7 +294,7 @@ void update_hd_crop_scaled(int center_x, int center_y, int bg_top) {
         for (int y = 0; y < CROP_H; y++) {
             int tex_y0 = start_y + (curr_y_fp >> 16);
             int tex_y1 = (tex_y0 + 1 < src_h) ? (tex_y0 + 1) : tex_y0;
-            uint32_t wy = (curr_y_fp >> 12) & 15;
+            uint32_t wy = SHARP_WEIGHT_LUT[(curr_y_fp >> 12) & 15];
             uint32_t inv_wy = 16 - wy;
 
             u16* src_row0 = &src_buf[tex_y0 * src_w];
@@ -166,7 +305,7 @@ void update_hd_crop_scaled(int center_x, int center_y, int bg_top) {
             for (int x = 0; x < CROP_W; x++) {
                 int tex_x0 = start_x + (curr_x_fp >> 16);
                 int tex_x1 = (tex_x0 + 1 < src_w) ? (tex_x0 + 1) : tex_x0;
-                uint32_t wx = (curr_x_fp >> 12) & 15;
+                uint32_t wx = SHARP_WEIGHT_LUT[(curr_x_fp >> 12) & 15];
                 uint32_t inv_wx = 16 - wx;
 
                 u32 c00 = unpack_rgb555(src_row0[tex_x0]);
@@ -266,7 +405,8 @@ int main(void) {
     if (!nitroFSInit(NULL)) {
         consoleDemoInit();
         perror("NitroFS initialization failed!");
-        while(1) swiWaitForVBlank();
+        while(pmMainLoop()) swiWaitForVBlank();
+        return 0;
     }
 
     load_key_config();
@@ -275,7 +415,8 @@ int main(void) {
     if (total_chapters == 0) {
         consoleDemoInit();
         printf("Error: No valid 4-digit comic folders detected in NitroFS!");
-        while(1) swiWaitForVBlank();
+        while(pmMainLoop()) swiWaitForVBlank();
+        return 0;
     }
 
     lcdMainOnBottom();
@@ -300,15 +441,99 @@ int main(void) {
     bool in_zoom_mode = false;
     int debounce_counter = 0;
 
-    while(1) {
+    // 跳转菜单状态
+    bool in_jump_menu = false;
+    int jump_chap_idx = 0;
+    int jump_page = 1;
+    int jump_max_pages = 1;
+
+    while(pmMainLoop()) {
         scanKeys();
         u32 keys_down = keysDown();
         u32 keys_held = keysHeld();
+
+        // 合盖熄屏与休眠处理
+        if (keys_held & KEY_LID) {
+            powerOff(PM_BACKLIGHT_TOP | PM_BACKLIGHT_BOTTOM);
+            systemSleep();
+            while (pmMainLoop() && (keysHeld() & KEY_LID)) {
+                swiWaitForVBlank();
+                scanKeys();
+            }
+            powerOn(PM_BACKLIGHT_TOP | PM_BACKLIGHT_BOTTOM);
+            scanKeys();
+            continue;
+        }
+
+        // 按 SELECT 打开/关闭章节页码跳转菜单
+        if (in_jump_menu) {
+            bool menu_dirty = false;
+            if (keys_down & (KEY_B | KEY_SELECT)) {
+                in_jump_menu = false;
+                DC_FlushRange(next_thumb_buffer, THUMB_SIZE);
+                dmaCopy(next_thumb_buffer, bgGetGfxPtr(bg_view_top), THUMB_SIZE);
+            } else if (keys_down & KEY_A) {
+                in_jump_menu = false;
+                in_zoom_mode = false;
+                debounce_counter = 0;
+                current_chapter_idx = jump_chap_idx;
+                current_page = jump_page;
+                load_comic_page_double_view(valid_chapters[current_chapter_idx], current_page, bg_view_top, bg_touch_bottom);
+            } else if (keys_down & KEY_UP) {
+                if (jump_page < jump_max_pages) { jump_page++; menu_dirty = true; }
+            } else if (keys_down & KEY_DOWN) {
+                if (jump_page > 1) { jump_page--; menu_dirty = true; }
+            } else if (keys_down & KEY_RIGHT) {
+                jump_page += 10;
+                if (jump_page > jump_max_pages) jump_page = jump_max_pages;
+                menu_dirty = true;
+            } else if (keys_down & KEY_LEFT) {
+                jump_page -= 10;
+                if (jump_page < 1) jump_page = 1;
+                menu_dirty = true;
+            } else if (keys_down & KEY_R) {
+                if (jump_chap_idx < total_chapters - 1) {
+                    jump_chap_idx++;
+                    jump_max_pages = count_chapter_pages(valid_chapters[jump_chap_idx]);
+                    jump_page = 1;
+                    menu_dirty = true;
+                }
+            } else if (keys_down & KEY_L) {
+                if (jump_chap_idx > 0) {
+                    jump_chap_idx--;
+                    jump_max_pages = count_chapter_pages(valid_chapters[jump_chap_idx]);
+                    jump_page = 1;
+                    menu_dirty = true;
+                }
+            }
+
+            if (menu_dirty) {
+                draw_jump_menu(bg_view_top, jump_chap_idx, jump_page, jump_max_pages);
+            }
+            swiWaitForVBlank();
+            continue;
+        }
+
+        if (keys_down & KEY_SELECT) {
+            in_jump_menu = true;
+            in_zoom_mode = false;
+            debounce_counter = 0;
+            jump_chap_idx = current_chapter_idx;
+            jump_page = current_page;
+            jump_max_pages = count_chapter_pages(valid_chapters[jump_chap_idx]);
+            // 恢复右屏干净缩略图
+            DC_FlushRange(thumb_buffer, THUMB_SIZE);
+            dmaCopy(thumb_buffer, bgGetGfxPtr(bg_touch_bottom), THUMB_SIZE);
+            draw_jump_menu(bg_view_top, jump_chap_idx, jump_page, jump_max_pages);
+            swiWaitForVBlank();
+            continue;
+        }
+
         bool page_changed = false;
         bool zoom_changed = false;
 
         if (keys_down & btn_zoom_in) { 
-            if (current_zoom_idx < 3) {
+            if (current_zoom_idx < NUM_ZOOM_LEVELS - 1) {
                 current_zoom_idx++;
                 zoom_changed = true;
             }
@@ -355,18 +580,15 @@ int main(void) {
             
             if (keys_held & KEY_TOUCH) {
                 touchRead(&touch_pos);
-                // 过滤松手瞬间的 (0,0) 无效坐标
                 if (touch_pos.px > 0 || touch_pos.py > 0) {
                     bool need_redraw = false;
 
                     if (!in_zoom_mode) {
-                        // 刚点下屏幕时立即响应
                         last_tx = touch_pos.px;
                         last_ty = touch_pos.py;
                         in_zoom_mode = true;
                         need_redraw = true;
                     } else {
-                        // 按住状态下，只有移动超过防抖死区或切换了倍率才刷新
                         if (abs(touch_pos.px - last_tx) >= TOUCH_DEADZONE ||
                             abs(touch_pos.py - last_ty) >= TOUCH_DEADZONE) {
                             last_tx = touch_pos.px;

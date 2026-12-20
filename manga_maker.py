@@ -1,5 +1,7 @@
 import glob
+import json
 import os
+import random
 import re
 import struct
 import sys
@@ -7,7 +9,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageTk
 
 EXTS = [
     "*.jpg", "*.jpeg", "*.png", "*.bmp", "*.webp",
@@ -26,7 +28,6 @@ NDS_KEYS = {
     "L 肩键": 1 << 9,
     "R 肩键": 1 << 8,
     "START 键": 1 << 3,
-    "SELECT 键": 1 << 2,
 }
 
 HELP_TABS = [
@@ -75,40 +76,28 @@ HELP_TABS = [
         """【1. 漫画与输出设置】
 
 • 漫画卷文件夹：选择包含 0001、0002 等 4 位数字章节文件夹的上级目录。
-• 输出保存位置：生成后的 .nds 文件存放路径（默认保存在本软件所在目录）。
+• 输出保存位置：生成后的 .nds 文件存放路径（软件会自动记住上次的路径与参数）。
 • 封面图标(可选)：显示在烧录卡或 TWiLight Menu++ 列表中的 32×32 小图标。
 • 输出文件名：最终生成的 ROM 文件名，软件会自动补全 .nds 后缀，非法符号会自动替换为下划线。
-• NDS菜单标题：在掌机游戏列表里显示的标题（支持中文和英文）。
-  - 使用斜杠 / 换行，最多支持 3 行。
-  - 示例：输入“妖精的旋律/Vol.01”在掌机里会分两行显示。
+• NDS菜单标题：在掌机游戏列表里显示的标题（支持中文和英文，用 / 换行，最多 3 行）。
 • 目标机型（请务必按实际掌机选择）：
-  - DSi / DSi LL（1024×768 超清）：利用 16MB 内存，最高支持 4.0 倍高清放大。注意：不可在 NDSL 上运行！
-  - NDSL / 饭盒（768×576 高清）：适配 4MB 内存，最高支持 3.0 倍高清放大（DSi 也可兼容运行）。
+  - DSi / DSi LL（1024×768 超清）：利用 16MB 内存，支持 5 档缩放（1.5x~4.0x）。注意：不可在 NDSL 上运行！
+  - NDSL / 饭盒（768×576 高清）：适配 4MB 内存，支持 4 档缩放（1.5x~3.0x），DSi 也可兼容运行。
 
 
 【2. 自动切白边设置】
 
-扫描版漫画四周常有宽白边，开启后可自动裁掉白边，让漫画画面与对白文字在掌机屏幕上明显变大。
-
 • 开启自动裁切漫画白边：勾选即开启，取消勾选则保留原图四周白边。
-• 白色阈值（默认 220，范围 180~250）：
-  - 亮度低于该数值的像素才被判定为漫画墨迹。
-  - 如果老漫画扫描纸底发灰、白边切不干净，可适当调低（如 200）。
-  - 如果漫画淡色网点较多担心误切，可适当调高（如 235）。
-• 单边最大裁切%（默认 20%，范围 5~35%）：
-  - 安全护栏：遇到整页大面积留白、只有中间一行字的页面时，最多每边只切掉设定比例，避免画面过度放大变形。
-• 安全留白（默认 4 像素，范围 0~20）：
-  - 扫描到漫画边框线后，向外多保留的缓冲像素，防止线条紧贴屏幕边缘。
+• 白色阈值（默认 220，范围 180~250）：亮度低于该数值的像素才判定为漫画墨迹。纸底发灰切不干净可调低（如 200）；淡色网点多可调高（如 235）。
+• 单边最大裁切%（默认 20%）：安全护栏，防止大面积留白页被过度裁切。
+• 安全留白（默认 4 像素）：裁切后向外保留的缓冲像素。
+• 🔍 预览裁切效果：选好漫画卷文件夹后，可随机抽取一页并排对比裁切前后的效果，调整参数后点击刷新即可实时查看。
 
 
-【3. 掌机按键自定义】
+【3. 掌机按键自定义与配置记忆】
 
-可根据个人握持习惯，通过下拉菜单自由指定 6 个操作的按键：
-• 放大画面：提高放大倍率，右屏黑框变小（适合看极小字迹）。
-• 缩小画面：降低放大倍率，右屏黑框变大（一次看更大范围）。
-• 下一页 / 上一页：在当前章节内翻页。
-• 下一话 / 上一话：快速切换章节文件夹。
-※ 建议 6 个功能不要设为同一个按键，以免操作冲突。"""
+• 可通过下拉菜单自由指定 6 个操作的按键（SELECT 键固定保留用于呼出章节/页码跳转菜单）。
+• 软件会自动在同级目录保存 config.json，下次打开自动恢复上次的所有偏好设置。"""
     ),
     (
         "3. 掌机操作指南",
@@ -119,37 +108,36 @@ HELP_TABS = [
 • 右屏（下屏/触控屏）：显示当前页整页缩略图，同时作为触控放大区。
 • 左屏（上屏）：平时显示“下一页”预览；当触控笔按住右屏时，实时显示高清放大画面。
 
-2. 触控高清放大
-• 用触控笔点按或拖动右屏任意位置，左屏会同步放大该区域。
-• 右屏会显示一个黑色定位框，标示当前左屏正在放大的范围。
-• 程序内置了触控防抖死区：笔尖按住不动时画面稳固不抖动，拖动时依然跟手。
-• 松开触控笔后稍等片刻，左屏会自动恢复显示下一页预览。
+2. 触控高清放大与防抖
+• 用触控笔点按或拖动右屏任意位置，左屏同步放大该区域，内置触控防抖死区，按住不动画面稳固不抖动。
+• 按住右屏的同时按【放大/缩小】键可实时切换倍率（采用锐利双线性算法，兼顾清晰度与抗锯齿）：
+  - DSi 模式：1.5x / 2.0x / 2.5x / 3.0x / 4.0x（5 档）
+  - NDSL 模式：1.5x / 2.0x / 2.5x / 3.0x（4 档）
 
-3. 实时调整放大框大小
-• 用触控笔按住右屏不放的同时，按你设定的【放大画面】或【缩小画面】按键（默认方向键右/左），即可实时看到黑框缩放，切换 4 档清晰度：
-  - DSi 模式：1.5x / 2.0x / 3.0x / 4.0x
-  - NDSL 模式：1.5x / 2.0x / 2.5x / 3.0x
-• 2.0x 及以下自动调用 512×384 中清底图，搭配抗锯齿算法，线条细腻无锯齿。
+3. 章节与页码快速跳转（SELECT 键）
+• 阅读时按掌机上的 SELECT 键，左屏会弹出竖屏正向菜单，显示当前话数与页码：
+  - 方向键 上/下：页码 +1 / -1
+  - 方向键 右/左：页码 +10 / -10
+  - L / R 键：切换上一话 / 下一话
+  - A 键：确认跳转
+  - B 键 或 SELECT 键：取消并返回阅读
 
-4. 放进掌机运行
-把生成的 .nds 文件直接复制到烧录卡或 DSi SD 卡的任意目录（如 roms/nds/），在菜单里像启动普通游戏一样打开即可。"""
+4. 合盖熄屏休眠
+• 阅读中途直接合上掌机盖子即可自动熄屏进入低功耗休眠，开盖立刻亮屏继续看。"""
     ),
     (
         "4. 常见问题",
         """Q1：点击生成时提示“没有找到 4 位数字命名的章节文件夹”？
-A：请检查你选择的路径是否正确。应该选择“卷文件夹”本身，它的下一级必须直接是 0001、0002 或 0010、0020 这样的 4 位纯数字文件夹，不要多套一层，也不要直接选到 0001 里面去。
+A：请检查选择的路径，必须选“卷文件夹”本身，它的下一级必须直接是 0001、0002 或 0010、0020 这样的 4 位纯数字文件夹。
 
 Q2：在 NDSL 上打开黑屏、白屏或报错？
-A：请确认打包时“目标机型”是否误选了 DSi。DSi 版需要 16MB 内存，在只有 4MB 内存的 NDSL/初版 NDS 上无法运行，重新选“NDSL / 饭盒”生成即可。
+A：请确认打包时“目标机型”是否误选了 DSi。DSi 版需要 16MB 内存，在只有 4MB 内存的 NDSL 上无法运行，重新选“NDSL / 饭盒”生成即可。
 
 Q3：单卷放多少页比较合适？
-A：建议按实体漫画单行本分卷制作，每卷 150~250 页左右（DSi 版成品约 120~200 MB，NDSL 版约 80~140 MB）。不建议把十几卷塞进同一个 .nds，文件过大可能导致部分老烧录卡读取变慢或超出限制。
+A：建议按实体单行本分卷，每卷 150~250 页左右（DSi 版约 120~200 MB，NDSL 版约 80~140 MB）。
 
 Q4：生成的漫画在掌机菜单里没有显示中文标题或图标？
-A：部分较老的烧录卡内核不支持显示中文 Banner 标题（会显示乱码或空白），此时可在“NDS菜单标题”中改用英文或拼音；TWiLight Menu++ 均完美支持中文与自定义图标。
-
-Q5：某些页面四周还是有一点黑边，正常吗？
-A：正常。NDS 单屏比例固定为 4:3，而漫画单页通常偏修长，切掉白边后为了保证漫画人物不被拉扁变形，程序会按原比例等比缩放并在剩余极窄区域补黑边。"""
+A：部分老旧烧录卡内核不支持中文 Banner 标题，可在“NDS菜单标题”中改用英文或拼音；TWiLight Menu++ 均完美支持中文与自定义图标。"""
     ),
 ]
 
@@ -161,11 +149,9 @@ def get_app_dir() -> str:
 
 
 def get_template_path(tpl_name: str) -> str:
-    # 优先查找软件同级目录的 templates（方便以后手动更新模板）
     ext_path = os.path.join(get_app_dir(), "templates", tpl_name)
     if os.path.isfile(ext_path):
         return ext_path
-    # 其次使用打包进 EXE 内部的内置模板
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         int_path = os.path.join(sys._MEIPASS, "templates", tpl_name)
         if os.path.isfile(int_path):
@@ -400,17 +386,24 @@ class MangaMakerApp:
     def __init__(self, root):
         self.root = root
         self.root.title("NDS / DSi 漫画 ROM 本地制作工具")
-        self.root.geometry("700x730")
+        self.root.geometry("700x740")
         self.root.resizable(False, False)
 
         self.app_dir = get_app_dir()
+        self.config_path = os.path.join(self.app_dir, "config.json")
         self.help_win = None
+        self.preview_win = None
+        self.preview_img_path = None
+        self.preview_tk_before = None
+        self.preview_tk_after = None
+
         self.build_ui()
+        self.load_config()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def build_ui(self):
         pad = {"padx": 10, "pady": 5}
 
-        # 顶部快捷栏（带醒目的使用帮助按钮）
         f_top = ttk.Frame(self.root)
         f_top.pack(fill="x", padx=10, pady=(8, 2))
         ttk.Label(f_top, text="首次使用请先点击右侧查看完整制作教程与文件夹规范：", foreground="#555555").pack(side="left")
@@ -455,6 +448,7 @@ class MangaMakerApp:
         self.var_padding = tk.IntVar(value=4)
 
         ttk.Checkbutton(f_crop, text="开启自动裁切漫画白边", variable=self.var_crop_enable).grid(row=0, column=0, columnspan=3, sticky="w", padx=8, pady=4)
+        ttk.Button(f_crop, text="🔍 预览裁切效果", command=self.open_crop_preview).grid(row=0, column=4, columnspan=2, sticky="e", padx=8, pady=4)
 
         ttk.Label(f_crop, text="白色阈值(180~250)：").grid(row=1, column=0, sticky="e", padx=5, pady=4)
         ttk.Spinbox(f_crop, from_=180, to=250, textvariable=self.var_threshold, width=6).grid(row=1, column=1, sticky="w")
@@ -466,7 +460,7 @@ class MangaMakerApp:
         ttk.Spinbox(f_crop, from_=0, to=20, textvariable=self.var_padding, width=6).grid(row=1, column=5, sticky="w")
 
         # 3. 按键自定义
-        f_keys = ttk.LabelFrame(self.root, text="3. 掌机按键自定义")
+        f_keys = ttk.LabelFrame(self.root, text="3. 掌机按键自定义（SELECT 键固定用于呼出跳转菜单）")
         f_keys.pack(fill="x", **pad)
 
         key_names = list(NDS_KEYS.keys())
@@ -507,6 +501,149 @@ class MangaMakerApp:
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="e", padx=5, pady=4)
         ttk.Entry(parent, textvariable=var, width=50).grid(row=row, column=1, columnspan=2, sticky="w", padx=5)
         ttk.Button(parent, text="浏览...", command=cmd, width=8).grid(row=row, column=3, padx=5)
+
+    def load_config(self):
+        if not os.path.isfile(self.config_path):
+            return
+        try:
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if cfg.get("out_dir") and os.path.isdir(cfg["out_dir"]):
+                self.var_out_dir.set(cfg["out_dir"])
+            if cfg.get("device") in ("dsi", "ndsl"):
+                self.var_device.set(cfg["device"])
+            if "crop_enable" in cfg:
+                self.var_crop_enable.set(bool(cfg["crop_enable"]))
+            if "threshold" in cfg:
+                self.var_threshold.set(int(cfg["threshold"]))
+            if "max_crop" in cfg:
+                self.var_max_crop.set(int(cfg["max_crop"]))
+            if "padding" in cfg:
+                self.var_padding.set(int(cfg["padding"]))
+            keys_cfg = cfg.get("keys", {})
+            for k, var in self.key_vars.items():
+                if keys_cfg.get(k) in NDS_KEYS:
+                    var.set(keys_cfg[k])
+        except Exception:
+            pass
+
+    def save_config(self):
+        try:
+            cfg = {
+                "out_dir": self.var_out_dir.get().strip(),
+                "device": self.var_device.get(),
+                "crop_enable": self.var_crop_enable.get(),
+                "threshold": self.var_threshold.get(),
+                "max_crop": self.var_max_crop.get(),
+                "padding": self.var_padding.get(),
+                "keys": {k: v.get() for k, v in self.key_vars.items()},
+            }
+            with open(self.config_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def on_close(self):
+        self.save_config()
+        self.root.destroy()
+
+    def _collect_all_images(self, src):
+        if not src or not os.path.isdir(src):
+            return []
+        chapters = sorted(
+            d for d in os.listdir(src)
+            if os.path.isdir(os.path.join(src, d)) and len(d) == 4 and d.isdigit()
+        )
+        all_imgs = []
+        for chap in chapters:
+            cdir = os.path.join(src, chap)
+            for ext in EXTS:
+                all_imgs.extend(glob.glob(os.path.join(cdir, ext)))
+                all_imgs.extend(glob.glob(os.path.join(cdir, ext.upper())))
+        return sorted(set(all_imgs), key=natural_sort_key)
+
+    def open_crop_preview(self):
+        imgs = self._collect_all_images(self.var_src.get().strip())
+        if not imgs:
+            messagebox.showwarning("提示", "请先选择包含 4 位数字章节文件夹和图片的漫画卷目录！")
+            return
+
+        self.preview_img_path = random.choice(imgs)
+
+        if self.preview_win and self.preview_win.winfo_exists():
+            self.preview_win.lift()
+            self._render_crop_preview()
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("自动切白边效果预览")
+        win.geometry("760x560")
+        win.resizable(False, False)
+        self.preview_win = win
+
+        f_ctrl = ttk.Frame(win)
+        f_ctrl.pack(fill="x", padx=10, pady=8)
+        self.lbl_preview_file = ttk.Label(f_ctrl, text="", foreground="#444444")
+        self.lbl_preview_file.pack(side="left")
+
+        ttk.Button(f_ctrl, text="🔄 按当前参数刷新", command=self._render_crop_preview).pack(side="right", padx=4)
+        ttk.Button(f_ctrl, text="🎲 随机换一页", command=self._pick_random_preview).pack(side="right", padx=4)
+
+        f_imgs = ttk.Frame(win)
+        f_imgs.pack(fill="both", expand=True, padx=10, pady=5)
+
+        f_left = ttk.LabelFrame(f_imgs, text="裁切前（原图）")
+        f_left.pack(side="left", fill="both", expand=True, padx=(0, 5))
+        self.lbl_before_info = ttk.Label(f_left, text="")
+        self.lbl_before_info.pack(pady=2)
+        self.lbl_before_img = ttk.Label(f_left, background="#222222", anchor="center")
+        self.lbl_before_img.pack(fill="both", expand=True, padx=6, pady=6)
+
+        f_right = ttk.LabelFrame(f_imgs, text="裁切后（实际效果）")
+        f_right.pack(side="right", fill="both", expand=True, padx=(5, 0))
+        self.lbl_after_info = ttk.Label(f_right, text="")
+        self.lbl_after_info.pack(pady=2)
+        self.lbl_after_img = ttk.Label(f_right, background="#222222", anchor="center")
+        self.lbl_after_img.pack(fill="both", expand=True, padx=6, pady=6)
+
+        self._render_crop_preview()
+
+    def _pick_random_preview(self):
+        imgs = self._collect_all_images(self.var_src.get().strip())
+        if imgs:
+            self.preview_img_path = random.choice(imgs)
+            self._render_crop_preview()
+
+    def _render_crop_preview(self):
+        if not self.preview_img_path or not os.path.isfile(self.preview_img_path):
+            return
+        try:
+            orig = Image.open(self.preview_img_path).convert("RGB")
+            cropped = auto_crop_white_margins(
+                orig,
+                self.var_crop_enable.get(),
+                self.var_threshold.get(),
+                0.015,
+                self.var_padding.get(),
+                self.var_max_crop.get() / 100.0,
+            )
+
+            rel = os.path.join(os.path.basename(os.path.dirname(self.preview_img_path)), os.path.basename(self.preview_img_path))
+            self.lbl_preview_file.config(text=f"当前抽样：{rel}")
+            self.lbl_before_info.config(text=f"尺寸：{orig.width} × {orig.height}")
+            self.lbl_after_info.config(text=f"尺寸：{cropped.width} × {cropped.height}")
+
+            disp_orig = orig.copy()
+            disp_orig.thumbnail((340, 440), Image.Resampling.LANCZOS)
+            disp_crop = cropped.copy()
+            disp_crop.thumbnail((340, 440), Image.Resampling.LANCZOS)
+
+            self.preview_tk_before = ImageTk.PhotoImage(disp_orig)
+            self.preview_tk_after = ImageTk.PhotoImage(disp_crop)
+            self.lbl_before_img.config(image=self.preview_tk_before)
+            self.lbl_after_img.config(image=self.preview_tk_after)
+        except Exception as e:
+            messagebox.showerror("预览失败", str(e))
 
     def open_help(self):
         if self.help_win and self.help_win.winfo_exists():
@@ -596,7 +733,6 @@ class MangaMakerApp:
             messagebox.showerror("提示", "请先选择有效的输出保存位置！")
             return
 
-        # 检查是否有重复按键设置
         selected_keys = [v.get() for v in self.key_vars.values()]
         if len(selected_keys) != len(set(selected_keys)):
             if not messagebox.askyesno("按键重复提醒", "检测到有两个功能设置了相同的按键，可能导致掌机操作冲突。\n确定仍要继续生成吗？"):
@@ -609,6 +745,7 @@ class MangaMakerApp:
             messagebox.showerror("缺少模板", f"未找到模板文件：{tpl_name}\n请确认 templates 文件夹中包含该文件。")
             return
 
+        self.save_config()
         self.btn_start.config(state="disabled")
         self.log_text.config(state="normal")
         self.log_text.delete("1.0", "end")
