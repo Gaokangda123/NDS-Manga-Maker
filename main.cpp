@@ -41,11 +41,6 @@ static u32 btn_prev_chapter = KEY_R;
 #define FULL_SIZE        (FULL_W * FULL_H * 2)
 #define DEBOUNCE_FRAMES  12 
 
-// 锐利双线性权重映射表
-static const uint8_t SHARP_WEIGHT_LUT[16] = {
-    0, 0, 0, 0, 1, 2, 4, 7, 9, 12, 14, 15, 16, 16, 16, 16
-};
-
 static u16 thumb_buffer[THUMB_W * THUMB_H] __attribute__((aligned(4)));      
 static u16 next_thumb_buffer[THUMB_W * THUMB_H] __attribute__((aligned(4))); 
 static u16 mid_res_buffer[MID_W * MID_H] __attribute__((aligned(4)));
@@ -230,7 +225,6 @@ void draw_jump_menu(int bg_top, int sel_chap_idx, int sel_page, int max_pages) {
     u16 yellow     = RGB15(31, 29, 10) | BIT(15);
     u16 cyan       = RGB15(14, 28, 31) | BIT(15);
 
-    // 绘制居中弹窗背景与边框
     fill_rect_portrait(zoom_buffer, 10, 42, 172, 172, border_col);
     fill_rect_portrait(zoom_buffer, 12, 44, 168, 168, bg_col);
 
@@ -246,9 +240,9 @@ void draw_jump_menu(int bg_top, int sel_chap_idx, int sel_page, int max_pages) {
 
     fill_rect_portrait(zoom_buffer, 20, 128, 152, 1, border_col);
 
-    draw_text_portrait(zoom_buffer, 22, 138, "UP/DN : +/-1 PG", white, 1);
-    draw_text_portrait(zoom_buffer, 22, 152, "LEFT/RIGHT : +/-10 PG", white, 1);
-    draw_text_portrait(zoom_buffer, 22, 166, "L / R : PREV/NEXT CH", white, 1);
+    draw_text_portrait(zoom_buffer, 22, 138, "UP/DOWN   : +/-1 PG", white, 1);
+    draw_text_portrait(zoom_buffer, 22, 152, "LEFT/RIGHT: +/-10 PG", white, 1);
+    draw_text_portrait(zoom_buffer, 22, 166, "L / R     : PREV/NEXT", white, 1);
     draw_text_portrait(zoom_buffer, 22, 186, "A: GO   B/SEL: BACK", yellow, 1);
 
     DC_FlushRange(zoom_buffer, THUMB_SIZE);
@@ -294,7 +288,7 @@ void update_hd_crop_scaled(int center_x, int center_y, int bg_top) {
         for (int y = 0; y < CROP_H; y++) {
             int tex_y0 = start_y + (curr_y_fp >> 16);
             int tex_y1 = (tex_y0 + 1 < src_h) ? (tex_y0 + 1) : tex_y0;
-            uint32_t wy = SHARP_WEIGHT_LUT[(curr_y_fp >> 12) & 15];
+            uint32_t wy = (curr_y_fp >> 12) & 15;
             uint32_t inv_wy = 16 - wy;
 
             u16* src_row0 = &src_buf[tex_y0 * src_w];
@@ -305,7 +299,7 @@ void update_hd_crop_scaled(int center_x, int center_y, int bg_top) {
             for (int x = 0; x < CROP_W; x++) {
                 int tex_x0 = start_x + (curr_x_fp >> 16);
                 int tex_x1 = (tex_x0 + 1 < src_w) ? (tex_x0 + 1) : tex_x0;
-                uint32_t wx = SHARP_WEIGHT_LUT[(curr_x_fp >> 12) & 15];
+                uint32_t wx = (curr_x_fp >> 12) & 15;
                 uint32_t inv_wx = 16 - wx;
 
                 u32 c00 = unpack_rgb555(src_row0[tex_x0]);
@@ -441,7 +435,6 @@ int main(void) {
     bool in_zoom_mode = false;
     int debounce_counter = 0;
 
-    // 跳转菜单状态
     bool in_jump_menu = false;
     int jump_chap_idx = 0;
     int jump_page = 1;
@@ -465,7 +458,7 @@ int main(void) {
             continue;
         }
 
-        // 按 SELECT 打开/关闭章节页码跳转菜单
+        // 章节页码跳转菜单
         if (in_jump_menu) {
             bool menu_dirty = false;
             if (keys_down & (KEY_B | KEY_SELECT)) {
@@ -521,7 +514,6 @@ int main(void) {
             jump_chap_idx = current_chapter_idx;
             jump_page = current_page;
             jump_max_pages = count_chapter_pages(valid_chapters[jump_chap_idx]);
-            // 恢复右屏干净缩略图
             DC_FlushRange(thumb_buffer, THUMB_SIZE);
             dmaCopy(thumb_buffer, bgGetGfxPtr(bg_touch_bottom), THUMB_SIZE);
             draw_jump_menu(bg_view_top, jump_chap_idx, jump_page, jump_max_pages);
