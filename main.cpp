@@ -247,7 +247,7 @@ void draw_jump_menu(int bg_top, int sel_chap_idx, int sel_page, int max_pages) {
     fill_rect_portrait(zoom_buffer, 20, 128, 152, 1, border_col);
 
     draw_text_portrait(zoom_buffer, 22, 138, "UP/DN : +/-1 PG", white, 1);
-    draw_text_portrait(zoom_buffer, 22, 152, "LT/RT : +/-10 PG", white, 1);
+    draw_text_portrait(zoom_buffer, 22, 152, "LEFT/RIGHT : +/-10 PG", white, 1);
     draw_text_portrait(zoom_buffer, 22, 166, "L / R : PREV/NEXT CH", white, 1);
     draw_text_portrait(zoom_buffer, 22, 186, "A: GO   B/SEL: BACK", yellow, 1);
 
