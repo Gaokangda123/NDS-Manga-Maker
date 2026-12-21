@@ -4,12 +4,16 @@
 #include <string.h>
 #include <filesystem.h>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <ctype.h>
 
 // ================= 触控与平移设置 =================
 #define TOUCH_DEADZONE   3
-#define PAN_SPEED        3
+#define OSD_SHOW_FRAMES  75
+static int pan_speeds[3] = {3, 6, 9}; // 慢 / 中 / 快（可通过 keys.cfg 覆盖）
+static int current_pan_idx = 1;       // 默认中速
+static const char* PAN_LABELS[3] = {"SLOW", "MID", "FAST"};
 // ================================================
 
 static u32 btn_zoom_in      = KEY_RIGHT;
@@ -18,6 +22,7 @@ static u32 btn_next_page    = KEY_UP;
 static u32 btn_prev_page    = KEY_DOWN;
 static u32 btn_next_chapter = KEY_L;
 static u32 btn_prev_chapter = KEY_R;
+static unsigned int rom_save_id = 0;
 
 #if defined(__has_include)
   #if __has_include("resolution_config.h")
@@ -41,13 +46,13 @@ static u32 btn_prev_chapter = KEY_R;
 #define THUMB_SIZE       (THUMB_W * THUMB_H * 2)
 #define MID_SIZE         (MID_W * MID_H * 2)
 #define FULL_SIZE        (FULL_W * FULL_H * 2)
-#define DEBOUNCE_FRAMES  12 
+#define DEBOUNCE_FRAMES  12
 
-static u16 thumb_buffer[THUMB_W * THUMB_H] __attribute__((aligned(4)));      
-static u16 next_thumb_buffer[THUMB_W * THUMB_H] __attribute__((aligned(4))); 
+static u16 thumb_buffer[THUMB_W * THUMB_H] __attribute__((aligned(4)));
+static u16 next_thumb_buffer[THUMB_W * THUMB_H] __attribute__((aligned(4)));
 static u16 mid_res_buffer[MID_W * MID_H] __attribute__((aligned(4)));
-static u16 high_res_buffer[FULL_W * FULL_H] __attribute__((aligned(4)));      
-static u16 zoom_buffer[CROP_W * CROP_H] __attribute__((aligned(4)));          
+static u16 high_res_buffer[FULL_W * FULL_H] __attribute__((aligned(4)));
+static u16 zoom_buffer[CROP_W * CROP_H] __attribute__((aligned(4)));
 
 #if FULL_SCALE >= 4
 static const float ZOOM_LEVELS[] = {1.5f, 2.0f, 2.5f, 3.0f, 4.0f};
@@ -62,14 +67,54 @@ static int total_chapters = 0;
 static int current_chapter_idx = 0;
 
 static bool fat_ready = false;
-static char save_file_path[256] = "mangaman.pos";
+static char save_file_path[512] = "mangaman.pos";
 
-// ================= 断点续读进度存取 =================
+static int osd_timer = 0;
+static char osd_text[24] = "";
+
+// ================= 文件读取与断点续读 =================
+// 返回值: 0=文件不存在, 1=短读/损坏(已补零), 2=完整读取
+static int read_bin_file(const char* path, u16* dst, size_t expected_bytes, bool zero_on_missing) {
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+        if (zero_on_missing) dmaFillWords(0, dst, expected_bytes);
+        return 0;
+    }
+    size_t n = fread(dst, 1, expected_bytes, f);
+    fclose(f);
+    if (n < expected_bytes) {
+        memset(((u8*)dst) + n, 0, expected_bytes - n);
+        return 1;
+    }
+    return 2;
+}
+
+static bool is_file_exist(int chapter, int page, const char* suffix) {
+    char file_path[64];
+    snprintf(file_path, sizeof(file_path), "nitro:/%04d/page%03d_%s.bin", chapter, page, suffix);
+    FILE* file = fopen(file_path, "rb");
+    if (file) {
+        fclose(file);
+        return true;
+    }
+    return false;
+}
+
 static void init_save_path(int argc, char** argv) {
     if (argc > 0 && argv && argv[0] && argv[0][0] != '\0') {
-        snprintf(save_file_path, sizeof(save_file_path), "%s.pos", argv[0]);
+        size_t len = strlen(argv[0]);
+        if (len >= 4 && strcmp(argv[0] + len - 4, ".pos") == 0) {
+            int n = snprintf(save_file_path, sizeof(save_file_path), "%s", argv[0]);
+            if (n >= 0 && (size_t)n < sizeof(save_file_path)) return;
+        } else {
+            int n = snprintf(save_file_path, sizeof(save_file_path), "%s.pos", argv[0]);
+            if (n >= 0 && (size_t)n < sizeof(save_file_path)) return;
+        }
+    }
+    if (rom_save_id != 0) {
+        snprintf(save_file_path, sizeof(save_file_path), "manga_%08X.pos", rom_save_id);
     } else {
-        strcpy(save_file_path, "mangaman.pos");
+        snprintf(save_file_path, sizeof(save_file_path), "mangaman.pos");
     }
 }
 
@@ -81,8 +126,6 @@ static void save_progress(int chapter_num, int page) {
         fclose(f);
     }
 }
-
-static bool is_file_exist(int chapter, int page, const char* suffix);
 
 static void load_progress(int* out_chap_idx, int* out_page) {
     if (!fat_ready) return;
@@ -151,6 +194,7 @@ static void get_glyph_5x7(char c, uint8_t out[7]) {
     if (c >= 'a' && c <= 'z') c -= 32;
     if (c >= 'A' && c <= 'Z') { memcpy(out, letters[c - 'A'], 7); return; }
     if (c == ':') { uint8_t g[7]={0x00,0x04,0x04,0x00,0x04,0x04,0x00}; memcpy(out,g,7); }
+    else if (c == '.') { uint8_t g[7]={0x00,0x00,0x00,0x00,0x00,0x0C,0x0C}; memcpy(out,g,7); }
     else if (c == '/') { uint8_t g[7]={0x01,0x01,0x02,0x04,0x08,0x10,0x10}; memcpy(out,g,7); }
     else if (c == '-') { uint8_t g[7]={0x00,0x00,0x00,0x1F,0x00,0x00,0x00}; memcpy(out,g,7); }
     else if (c == '+') { uint8_t g[7]={0x00,0x04,0x04,0x1F,0x04,0x04,0x00}; memcpy(out,g,7); }
@@ -193,13 +237,55 @@ static void draw_text_portrait(u16* buf, int x, int y, const char* s, u16 color,
         s++;
     }
 }
+
+static void show_osd(const char* msg) {
+    snprintf(osd_text, sizeof(osd_text), "%s", msg);
+    osd_timer = OSD_SHOW_FRAMES;
+}
+
+static void draw_osd_on_buf(u16* buf) {
+    if (osd_timer <= 0 || osd_text[0] == '\0') return;
+    int len = (int)strlen(osd_text);
+    int box_w = len * 6 + 7;
+    int box_h = 13;
+    if (box_w > 180) box_w = 180;
+    u16 border = RGB15(24, 24, 28) | BIT(15);
+    u16 bg     = RGB15(2, 3, 6) | BIT(15);
+    u16 yellow = RGB15(31, 29, 10) | BIT(15);
+    fill_rect_portrait(buf, 5, 5, box_w, box_h, border);
+    fill_rect_portrait(buf, 6, 6, box_w - 2, box_h - 2, bg);
+    draw_text_portrait(buf, 9, 8, osd_text, yellow, 1);
+}
+
+static void push_top_with_optional_osd(u16* src_buf, int bg_top) {
+    if (osd_timer > 0 && osd_text[0] != '\0') {
+        draw_osd_on_buf(src_buf);
+    }
+    DC_FlushRange(src_buf, THUMB_SIZE);
+    dmaCopy(src_buf, bgGetGfxPtr(bg_top), THUMB_SIZE);
+}
+
+static void show_next_preview_top(int bg_top) {
+    if (osd_timer > 0 && osd_text[0] != '\0') {
+        memcpy(zoom_buffer, next_thumb_buffer, THUMB_SIZE);
+        push_top_with_optional_osd(zoom_buffer, bg_top);
+    } else {
+        DC_FlushRange(next_thumb_buffer, THUMB_SIZE);
+        dmaCopy(next_thumb_buffer, bgGetGfxPtr(bg_top), THUMB_SIZE);
+    }
+}
 // =============================================================
 
 void load_key_config() {
     FILE* f = fopen("nitro:/keys.cfg", "r");
     if (!f) return;
     unsigned int k1, k2, k3, k4, k5, k6;
-    if (fscanf(f, "%u %u %u %u %u %u", &k1, &k2, &k3, &k4, &k5, &k6) == 6) {
+    int p_slow = 3, p_mid = 6, p_fast = 9, def_zoom = -1;
+    unsigned int parsed_rom_id = 0;
+    int n = fscanf(f, "%u %u %u %u %u %u %d %d %d %d %x",
+                   &k1, &k2, &k3, &k4, &k5, &k6,
+                   &p_slow, &p_mid, &p_fast, &def_zoom, &parsed_rom_id);
+    if (n >= 6) {
         btn_zoom_in      = k1;
         btn_zoom_out     = k2;
         btn_next_page    = k3;
@@ -207,20 +293,46 @@ void load_key_config() {
         btn_next_chapter = k5;
         btn_prev_chapter = k6;
     }
+    if (n >= 9) {
+        if (p_slow >= 1 && p_slow <= 30) pan_speeds[0] = p_slow;
+        if (p_mid  >= 1 && p_mid  <= 30) pan_speeds[1] = p_mid;
+        if (p_fast >= 1 && p_fast <= 30) pan_speeds[2] = p_fast;
+    }
+    if (n >= 10 && def_zoom >= 0) {
+        if (def_zoom >= NUM_ZOOM_LEVELS) def_zoom = NUM_ZOOM_LEVELS - 1;
+        current_zoom_idx = def_zoom;
+    }
+    if (n >= 11 && parsed_rom_id != 0) {
+        rom_save_id = parsed_rom_id;
+    }
     fclose(f);
 }
 
 void scan_and_sort_chapters() {
     DIR* dir = opendir("nitro:/");
     if (!dir) return;
-    
+
     struct dirent* entry;
     total_chapters = 0;
-    
+
     while ((entry = readdir(dir))) {
-        if (entry->d_type == DT_DIR) {
-            char* name = entry->d_name;
-            if (strlen(name) == 4 && isdigit(name[0]) && isdigit(name[1]) && isdigit(name[2]) && isdigit(name[3])) {
+        const char* name = entry->d_name;
+        if (strlen(name) == 4 &&
+            isdigit((unsigned char)name[0]) &&
+            isdigit((unsigned char)name[1]) &&
+            isdigit((unsigned char)name[2]) &&
+            isdigit((unsigned char)name[3])) {
+
+            bool is_dir = (entry->d_type == DT_DIR);
+            if (entry->d_type == DT_UNKNOWN) {
+                char full_path[64];
+                snprintf(full_path, sizeof(full_path), "nitro:/%s", name);
+                struct stat st;
+                if (stat(full_path, &st) == 0 && S_ISDIR(st.st_mode)) {
+                    is_dir = true;
+                }
+            }
+            if (is_dir) {
                 valid_chapters[total_chapters++] = atoi(name);
                 if (total_chapters >= 256) break;
             }
@@ -237,17 +349,6 @@ void scan_and_sort_chapters() {
             }
         }
     }
-}
-
-static bool is_file_exist(int chapter, int page, const char* suffix) {
-    char file_path[64];
-    sprintf(file_path, "nitro:/%04d/page%03d_%s.bin", chapter, page, suffix);
-    FILE* file = fopen(file_path, "rb");
-    if (file) {
-        fclose(file);
-        return true;
-    }
-    return false;
 }
 
 int count_chapter_pages(int chapter) {
@@ -277,10 +378,10 @@ void draw_jump_menu(int bg_top, int sel_chap_idx, int sel_page, int max_pages) {
     fill_rect_portrait(zoom_buffer, 20, 74, 152, 1, border_col);
 
     char line[32];
-    sprintf(line, "CH: %04d (%d/%d)", valid_chapters[sel_chap_idx], sel_chap_idx + 1, total_chapters);
+    snprintf(line, sizeof(line), "CH: %04d (%d/%d)", valid_chapters[sel_chap_idx], sel_chap_idx + 1, total_chapters);
     draw_text_portrait(zoom_buffer, 22, 86, line, cyan, 1);
 
-    sprintf(line, "PG: %03d / %03d", sel_page, max_pages);
+    snprintf(line, sizeof(line), "PG: %03d / %03d", sel_page, max_pages);
     draw_text_portrait(zoom_buffer, 22, 104, line, white, 2);
 
     fill_rect_portrait(zoom_buffer, 20, 128, 152, 1, border_col);
@@ -321,7 +422,7 @@ void update_hd_crop_scaled(int center_x, int center_y, int bg_top) {
     int src_scale = use_mid ? MID_SCALE : FULL_SCALE;
 
     int crop_w = (int)((float)src_w / multiplier);
-    int crop_h = (crop_w * 3) / 4; 
+    int crop_h = (crop_w * 3) / 4;
 
     int hd_cx = center_x * src_scale;
     int hd_cy = center_y * src_scale;
@@ -340,7 +441,7 @@ void update_hd_crop_scaled(int center_x, int center_y, int bg_top) {
         }
     } else {
         uint32_t step_x = (crop_w << 16) / CROP_W;
-        uint32_t step_y = (crop_h << 16) / CROP_H; 
+        uint32_t step_y = (crop_h << 16) / CROP_H;
 
         uint32_t curr_y_fp = 0;
         for (int y = 0; y < CROP_H; y++) {
@@ -376,60 +477,36 @@ void update_hd_crop_scaled(int center_x, int center_y, int bg_top) {
         }
     }
 
-    DC_FlushRange(zoom_buffer, THUMB_SIZE);
-    dmaCopy(zoom_buffer, bgGetGfxPtr(bg_top), THUMB_SIZE);
+    push_top_with_optional_osd(zoom_buffer, bg_top);
 }
 
-void load_comic_page_double_view(int chapter, int page, int bg_top, int bg_bottom) {
+void load_comic_page_double_view(int chap_idx, int page, int bg_top, int bg_bottom) {
     char path[64];
+    int chapter = valid_chapters[chap_idx];
 
-    sprintf(path, "nitro:/%04d/page%03d_full.bin", chapter, page);
-    FILE* f_full = fopen(path, "rb");
-    if (f_full) {
-        fread(high_res_buffer, 1, FULL_SIZE, f_full);
-        fclose(f_full);
-    } else {
-        dmaFillWords(0, high_res_buffer, FULL_SIZE);
-    }
+    snprintf(path, sizeof(path), "nitro:/%04d/page%03d_full.bin", chapter, page);
+    read_bin_file(path, high_res_buffer, FULL_SIZE, true);
 
-    sprintf(path, "nitro:/%04d/page%03d_mid.bin", chapter, page);
-    FILE* f_mid = fopen(path, "rb");
-    if (f_mid) {
-        fread(mid_res_buffer, 1, MID_SIZE, f_mid);
-        fclose(f_mid);
-    } else {
-        dmaFillWords(0, mid_res_buffer, MID_SIZE);
-    }
+    snprintf(path, sizeof(path), "nitro:/%04d/page%03d_mid.bin", chapter, page);
+    read_bin_file(path, mid_res_buffer, MID_SIZE, true);
 
-    sprintf(path, "nitro:/%04d/page%03d_thumb.bin", chapter, page);
-    FILE* f_thumb = fopen(path, "rb");
-    if (f_thumb) {
-        fread(thumb_buffer, 1, THUMB_SIZE, f_thumb);
-        fclose(f_thumb);
-    } else {
-        dmaFillWords(0, thumb_buffer, THUMB_SIZE);
-    }
+    snprintf(path, sizeof(path), "nitro:/%04d/page%03d_thumb.bin", chapter, page);
+    read_bin_file(path, thumb_buffer, THUMB_SIZE, true);
 
-    if (is_file_exist(chapter, page + 1, "thumb")) {
-        sprintf(path, "nitro:/%04d/page%03d_thumb.bin", chapter, page + 1);
-        FILE* f_next = fopen(path, "rb");
-        if (f_next) {
-            fread(next_thumb_buffer, 1, THUMB_SIZE, f_next);
-            fclose(f_next);
+    // 直接尝试读取下一页缩略图，失败再尝试下一话第 1 页，省去重复 fopen 检查
+    snprintf(path, sizeof(path), "nitro:/%04d/page%03d_thumb.bin", chapter, page + 1);
+    if (read_bin_file(path, next_thumb_buffer, THUMB_SIZE, false) == 0) {
+        int next_ret = 0;
+        if (chap_idx < total_chapters - 1) {
+            snprintf(path, sizeof(path), "nitro:/%04d/page001_thumb.bin", valid_chapters[chap_idx + 1]);
+            next_ret = read_bin_file(path, next_thumb_buffer, THUMB_SIZE, false);
         }
-    } else if (current_chapter_idx < total_chapters - 1 && is_file_exist(valid_chapters[current_chapter_idx + 1], 1, "thumb")) {
-        sprintf(path, "nitro:/%04d/page001_thumb.bin", valid_chapters[current_chapter_idx + 1]);
-        FILE* f_next = fopen(path, "rb");
-        if (f_next) {
-            fread(next_thumb_buffer, 1, THUMB_SIZE, f_next);
-            fclose(f_next);
+        if (next_ret == 0) {
+            dmaFillWords(0, next_thumb_buffer, THUMB_SIZE);
         }
-    } else {
-        dmaFillWords(0, next_thumb_buffer, THUMB_SIZE); 
     }
 
-    DC_FlushRange(next_thumb_buffer, THUMB_SIZE);
-    dmaCopy(next_thumb_buffer, bgGetGfxPtr(bg_top), THUMB_SIZE);
+    show_next_preview_top(bg_top);
 
     DC_FlushRange(thumb_buffer, THUMB_SIZE);
     dmaCopy(thumb_buffer, bgGetGfxPtr(bg_bottom), THUMB_SIZE);
@@ -438,8 +515,10 @@ void load_comic_page_double_view(int chapter, int page, int bg_top, int bg_botto
 void draw_radar_rect_dynamic(u16* dst_buf, int tx, int ty) {
     float multiplier = ZOOM_LEVELS[current_zoom_idx];
     int rw = (int)(256.0f / multiplier);
-    int rh = (rw * 3) / 4; 
-    
+    int rh = (rw * 3) / 4;
+    if (rw < 2) rw = 2;
+    if (rh < 2) rh = 2;
+
     int rx = tx - (rw / 2);
     int ry = ty - (rh / 2);
 
@@ -470,7 +549,6 @@ static void render_zoom_and_radar(int tx, int ty, int bg_top, int bg_bottom) {
 
 int main(int argc, char** argv) {
     fat_ready = fatInitDefault();
-    init_save_path(argc, argv);
 
     if (!nitroFSInit(NULL)) {
         consoleDemoInit();
@@ -480,8 +558,9 @@ int main(int argc, char** argv) {
     }
 
     load_key_config();
+    init_save_path(argc, argv);
     scan_and_sort_chapters();
-    
+
     if (total_chapters == 0) {
         consoleDemoInit();
         printf("Error: No valid 4-digit comic folders detected in NitroFS!");
@@ -503,7 +582,7 @@ int main(int argc, char** argv) {
     int current_page = 1;
     load_progress(&current_chapter_idx, &current_page);
 
-    load_comic_page_double_view(valid_chapters[current_chapter_idx], current_page, bg_view_top, bg_touch_bottom);
+    load_comic_page_double_view(current_chapter_idx, current_page, bg_view_top, bg_touch_bottom);
 
     touchPosition touch_pos;
     int last_tx = THUMB_W - 1;
@@ -518,6 +597,8 @@ int main(int argc, char** argv) {
     int jump_chap_idx = 0;
     int jump_page = 1;
     int jump_max_pages = 1;
+
+    char msg_buf[24];
 
     while(pmMainLoop()) {
         scanKeys();
@@ -537,24 +618,37 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        // OSD 自动倒计时并在到期时干净擦除角标
+        if (osd_timer > 0 && !in_jump_menu) {
+            osd_timer--;
+            if (osd_timer == 0) {
+                if (lock_zoom_mode || in_zoom_mode) {
+                    update_hd_crop_scaled(last_tx, last_ty, bg_view_top);
+                } else {
+                    show_next_preview_top(bg_view_top);
+                }
+            }
+        }
+
         // 章节页码跳转菜单
         if (in_jump_menu) {
             bool menu_dirty = false;
             if (keys_down & (KEY_B | KEY_SELECT)) {
                 in_jump_menu = false;
+                osd_timer = 0;
                 if (lock_zoom_mode) {
                     render_zoom_and_radar(last_tx, last_ty, bg_view_top, bg_touch_bottom);
                 } else {
-                    DC_FlushRange(next_thumb_buffer, THUMB_SIZE);
-                    dmaCopy(next_thumb_buffer, bgGetGfxPtr(bg_view_top), THUMB_SIZE);
+                    show_next_preview_top(bg_view_top);
                 }
             } else if (keys_down & KEY_A) {
                 in_jump_menu = false;
                 in_zoom_mode = false;
+                osd_timer = 0;
                 debounce_counter = 0;
                 current_chapter_idx = jump_chap_idx;
                 current_page = jump_page;
-                load_comic_page_double_view(valid_chapters[current_chapter_idx], current_page, bg_view_top, bg_touch_bottom);
+                load_comic_page_double_view(current_chapter_idx, current_page, bg_view_top, bg_touch_bottom);
                 save_progress(valid_chapters[current_chapter_idx], current_page);
                 if (lock_zoom_mode) {
                     last_tx = THUMB_W - 1;
@@ -601,6 +695,7 @@ int main(int argc, char** argv) {
         if (keys_down & KEY_SELECT) {
             in_jump_menu = true;
             in_zoom_mode = false;
+            osd_timer = 0;
             debounce_counter = 0;
             jump_chap_idx = current_chapter_idx;
             jump_page = current_page;
@@ -616,13 +711,14 @@ int main(int argc, char** argv) {
         if (keys_down & KEY_START) {
             lock_zoom_mode = !lock_zoom_mode;
             in_zoom_mode = false;
+            osd_timer = 0;
             debounce_counter = 0;
             if (lock_zoom_mode) {
+                show_osd("LOCK ON");
                 clamp_center_to_zoom(&last_tx, &last_ty);
                 render_zoom_and_radar(last_tx, last_ty, bg_view_top, bg_touch_bottom);
             } else {
-                DC_FlushRange(next_thumb_buffer, THUMB_SIZE);
-                dmaCopy(next_thumb_buffer, bgGetGfxPtr(bg_view_top), THUMB_SIZE);
+                show_next_preview_top(bg_view_top);
                 DC_FlushRange(thumb_buffer, THUMB_SIZE);
                 dmaCopy(thumb_buffer, bgGetGfxPtr(bg_touch_bottom), THUMB_SIZE);
             }
@@ -634,21 +730,45 @@ int main(int argc, char** argv) {
         bool zoom_changed = false;
 
         if (lock_zoom_mode) {
-            // ================= 锁定模式（方案 A） =================
-            // A/B 调缩放，R/L 跨话无缝翻页，十字键平滑平移，触控屏同步可用
+            // ================= 锁定模式 =================
+            // A/B 调缩放，X/Y 调移速，L 下一页 / R 上一页，十字键平滑平移
+            bool pan_changed = false;
+
             if (keys_down & KEY_A) {
                 if (current_zoom_idx < NUM_ZOOM_LEVELS - 1) {
                     current_zoom_idx++;
                     zoom_changed = true;
                 }
+                snprintf(msg_buf, sizeof(msg_buf), "Z:%.1fX", ZOOM_LEVELS[current_zoom_idx]);
+                show_osd(msg_buf);
+                pan_changed = true; // 确保即使到达上限也提示当前倍率
             } else if (keys_down & KEY_B) {
                 if (current_zoom_idx > 0) {
                     current_zoom_idx--;
                     zoom_changed = true;
                 }
+                snprintf(msg_buf, sizeof(msg_buf), "Z:%.1fX", ZOOM_LEVELS[current_zoom_idx]);
+                show_osd(msg_buf);
+                pan_changed = true;
             }
 
-            if (keys_down & KEY_R) {
+            if (keys_down & KEY_X) {
+                if (current_pan_idx < 2) {
+                    current_pan_idx++;
+                }
+                snprintf(msg_buf, sizeof(msg_buf), "SPD:%s(%d)", PAN_LABELS[current_pan_idx], pan_speeds[current_pan_idx]);
+                show_osd(msg_buf);
+                pan_changed = true;
+            } else if (keys_down & KEY_Y) {
+                if (current_pan_idx > 0) {
+                    current_pan_idx--;
+                }
+                snprintf(msg_buf, sizeof(msg_buf), "SPD:%s(%d)", PAN_LABELS[current_pan_idx], pan_speeds[current_pan_idx]);
+                show_osd(msg_buf);
+                pan_changed = true;
+            }
+
+            if (keys_down & KEY_L) {
                 if (is_file_exist(valid_chapters[current_chapter_idx], current_page + 1, "thumb")) {
                     current_page++;
                     page_changed = true;
@@ -657,7 +777,7 @@ int main(int argc, char** argv) {
                     current_page = 1;
                     page_changed = true;
                 }
-            } else if (keys_down & KEY_L) {
+            } else if (keys_down & KEY_R) {
                 if (current_page > 1) {
                     current_page--;
                     page_changed = true;
@@ -669,22 +789,22 @@ int main(int argc, char** argv) {
             }
 
             if (page_changed) {
-                load_comic_page_double_view(valid_chapters[current_chapter_idx], current_page, bg_view_top, bg_touch_bottom);
+                osd_timer = 0;
+                load_comic_page_double_view(current_chapter_idx, current_page, bg_view_top, bg_touch_bottom);
                 save_progress(valid_chapters[current_chapter_idx], current_page);
-                // 翻页后视野自动归位到新页右上角（日漫阅读起点）
                 last_tx = THUMB_W - 1;
                 last_ty = THUMB_H - 1;
                 clamp_center_to_zoom(&last_tx, &last_ty);
                 render_zoom_and_radar(last_tx, last_ty, bg_view_top, bg_touch_bottom);
             } else {
-                bool need_redraw = zoom_changed;
+                bool need_redraw = zoom_changed || pan_changed;
                 int old_tx = last_tx, old_ty = last_ty;
+                int pan_step = pan_speeds[current_pan_idx];
 
-                // 竖持状态下：物理右=视觉上，物理左=视觉下，物理上=视觉左，物理下=视觉右
-                if (keys_held & KEY_RIGHT) last_tx += PAN_SPEED;
-                if (keys_held & KEY_LEFT)  last_tx -= PAN_SPEED;
-                if (keys_held & KEY_UP)    last_ty -= PAN_SPEED;
-                if (keys_held & KEY_DOWN)  last_ty += PAN_SPEED;
+                if (keys_held & KEY_RIGHT) last_tx += pan_step;
+                if (keys_held & KEY_LEFT)  last_tx -= pan_step;
+                if (keys_held & KEY_UP)    last_ty -= pan_step;
+                if (keys_held & KEY_DOWN)  last_ty += pan_step;
 
                 if (keys_held & KEY_TOUCH) {
                     touchRead(&touch_pos);
@@ -708,30 +828,40 @@ int main(int argc, char** argv) {
             }
         } else {
             // ================= 常规触控模式 =================
-            if (keys_down & btn_zoom_in) { 
+            if (keys_down & btn_zoom_in) {
                 if (current_zoom_idx < NUM_ZOOM_LEVELS - 1) {
                     current_zoom_idx++;
                     zoom_changed = true;
                 }
+                snprintf(msg_buf, sizeof(msg_buf), "Z:%.1fX", ZOOM_LEVELS[current_zoom_idx]);
+                show_osd(msg_buf);
+                if (!in_zoom_mode) {
+                    show_next_preview_top(bg_view_top);
+                }
             }
-            else if (keys_down & btn_zoom_out) { 
+            else if (keys_down & btn_zoom_out) {
                 if (current_zoom_idx > 0) {
                     current_zoom_idx--;
                     zoom_changed = true;
+                }
+                snprintf(msg_buf, sizeof(msg_buf), "Z:%.1fX", ZOOM_LEVELS[current_zoom_idx]);
+                show_osd(msg_buf);
+                if (!in_zoom_mode) {
+                    show_next_preview_top(bg_view_top);
                 }
             }
 
             if (keys_down & btn_next_chapter) {
                 if (current_chapter_idx < total_chapters - 1) {
-                    current_chapter_idx++; 
-                    current_page = 1; 
+                    current_chapter_idx++;
+                    current_page = 1;
                     page_changed = true;
                 }
             }
             else if (keys_down & btn_prev_chapter) {
                 if (current_chapter_idx > 0) {
-                    current_chapter_idx--; 
-                    current_page = 1; 
+                    current_chapter_idx--;
+                    current_page = 1;
                     page_changed = true;
                 }
             }
@@ -758,13 +888,14 @@ int main(int argc, char** argv) {
 
             if (page_changed) {
                 in_zoom_mode = false;
+                osd_timer = 0;
                 debounce_counter = 0;
-                load_comic_page_double_view(valid_chapters[current_chapter_idx], current_page, bg_view_top, bg_touch_bottom);
+                load_comic_page_double_view(current_chapter_idx, current_page, bg_view_top, bg_touch_bottom);
                 save_progress(valid_chapters[current_chapter_idx], current_page);
             }
             else {
                 u16* bottom_vram = bgGetGfxPtr(bg_touch_bottom);
-                
+
                 if (keys_held & KEY_TOUCH) {
                     touchRead(&touch_pos);
                     if (touch_pos.px > 0 || touch_pos.py > 0) {
@@ -782,7 +913,7 @@ int main(int argc, char** argv) {
                                 last_ty = touch_pos.py;
                                 need_redraw = true;
                             }
-                            if (zoom_changed) {
+                            if (zoom_changed || (keys_down & (btn_zoom_in | btn_zoom_out))) {
                                 need_redraw = true;
                             }
                         }
@@ -796,12 +927,11 @@ int main(int argc, char** argv) {
                 }
                 else {
                     if (in_zoom_mode) {
-                        debounce_counter--; 
-                        
+                        debounce_counter--;
+
                         if (debounce_counter <= 0) {
                             in_zoom_mode = false;
-                            DC_FlushRange(next_thumb_buffer, THUMB_SIZE);
-                            dmaCopy(next_thumb_buffer, bgGetGfxPtr(bg_view_top), THUMB_SIZE);
+                            show_next_preview_top(bg_view_top);
 
                             DC_FlushRange(thumb_buffer, THUMB_SIZE);
                             dmaCopy(thumb_buffer, bottom_vram, THUMB_SIZE);
